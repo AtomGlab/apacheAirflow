@@ -2738,6 +2738,22 @@ class TestWatcherLogFile(WatcherLogFileHelpers):
         supervisor = mocker.MagicMock(spec=TriggerRunnerSupervisor, _exit_code=0)
         mocker.patch.object(TriggerRunnerSupervisor, "start", return_value=supervisor)
         mocker.patch("airflow.jobs.triggerer_job_runner.stats.initialize")
+        events = []
+
+        @contextlib.contextmanager
+        def defer_flush():
+            events.append("defer")
+            try:
+                yield
+            finally:
+                events.append("flush")
+
+        mocker.patch(
+            "airflow.sdk.log.load_remote_log_handler",
+            return_value=SimpleNamespace(defer_flush=defer_flush),
+        )
+        supervisor.close_trigger_log_files.side_effect = lambda: events.append("close")
+        supervisor.drain_log_uploads.side_effect = lambda: events.append("drain")
         job = Job()
         session.add(job)
         session.flush()
@@ -2753,6 +2769,39 @@ class TestWatcherLogFile(WatcherLogFileHelpers):
             "close_trigger_log_files",
             "drain_log_uploads",
         ]
+        assert events == ["defer", "close", "drain", "flush"]
+
+    def test_execute_continues_trigger_shutdown_when_remote_handler_lookup_fails(self, mocker, session):
+        supervisor = mocker.MagicMock(spec=TriggerRunnerSupervisor, _exit_code=0)
+        mocker.patch.object(TriggerRunnerSupervisor, "start", return_value=supervisor)
+        mocker.patch("airflow.jobs.triggerer_job_runner.stats.initialize")
+        mocker.patch("airflow.sdk.log.load_remote_log_handler", side_effect=RuntimeError("unavailable"))
+        job = Job()
+        session.add(job)
+        session.flush()
+        job_runner = TriggererJobRunner(job)
+        mocker.patch.object(job_runner, "register_signals")
+
+        job_runner._execute()
+
+        supervisor.close_trigger_log_files.assert_called_once()
+        supervisor.drain_log_uploads.assert_called_once()
+
+    def test_execute_continues_trigger_shutdown_when_remote_handler_import_fails(self, mocker, session):
+        supervisor = mocker.MagicMock(spec=TriggerRunnerSupervisor, _exit_code=0)
+        mocker.patch.object(TriggerRunnerSupervisor, "start", return_value=supervisor)
+        mocker.patch("airflow.jobs.triggerer_job_runner.stats.initialize")
+        job = Job()
+        session.add(job)
+        session.flush()
+        job_runner = TriggererJobRunner(job)
+        mocker.patch.object(job_runner, "register_signals")
+
+        with mock.patch.dict(sys.modules, {"airflow.sdk.log": None}):
+            job_runner._execute()
+
+        supervisor.close_trigger_log_files.assert_called_once()
+        supervisor.drain_log_uploads.assert_called_once()
 
     def test_orphaned_files_of_triggerers_that_are_not_alive_are_uploaded(
         self, supervisor_builder, session, mocker, tmp_path

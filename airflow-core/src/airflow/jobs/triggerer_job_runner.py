@@ -32,7 +32,7 @@ import time
 from collections import Counter, deque
 from collections.abc import Callable, Generator, Hashable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from socket import SHUT_RD, socket
@@ -353,19 +353,31 @@ class TriggererJobRunner(BaseJobRunner, LoggingMixin):
             self.log.exception("Exception when executing TriggerRunnerSupervisor.run")
             raise
         finally:
-            self.log.info("Waiting for triggers to clean up")
-            # Tell the subprocess to stop and then wait for it.
-            # If the user interrupts/terms again, _graceful_exit will allow them
-            # to force-kill here. trigger_runner may be None if start() raised.
+            defer_flush = None
             if self.trigger_runner is not None:
-                self.trigger_runner.kill(escalation_delay=10, force=True)
-                # kill() can return with log lines still unread, e.g. the "trigger completed" lines the
-                # runner writes as it cancels its triggers, so drain the sockets before uploading.
-                self.trigger_runner._shutdown_socket_reads()
-                self.trigger_runner.cleanup_sockets_after_kill()
-                self.trigger_runner.close_trigger_log_files()
-                self.trigger_runner.drain_log_uploads()
-            self.log.info("Exited trigger loop")
+                try:
+                    from airflow.sdk.log import load_remote_log_handler
+
+                    handler = load_remote_log_handler()
+                    defer_flush = getattr(handler, "defer_flush", None)
+                except Exception:
+                    self.log.exception(
+                        "Failed to prepare remote log flush batching during triggerer shutdown"
+                    )
+            with defer_flush() if callable(defer_flush) else nullcontext():
+                self.log.info("Waiting for triggers to clean up")
+                # Tell the subprocess to stop and then wait for it.
+                # If the user interrupts/TERMs again, _graceful_exit will allow them
+                # to force-kill here. trigger_runner may be None if start() raised.
+                if self.trigger_runner is not None:
+                    self.trigger_runner.kill(escalation_delay=10, force=True)
+                    # kill() can return with log lines still unread, e.g. the "trigger completed" lines the
+                    # runner writes as it cancels its triggers, so drain the sockets before uploading.
+                    self.trigger_runner._shutdown_socket_reads()
+                    self.trigger_runner.cleanup_sockets_after_kill()
+                    self.trigger_runner.close_trigger_log_files()
+                    self.trigger_runner.drain_log_uploads()
+                self.log.info("Exited trigger loop")
             if _prev_ctx is None:
                 os.environ.pop("_AIRFLOW_PROCESS_CONTEXT", None)
             else:

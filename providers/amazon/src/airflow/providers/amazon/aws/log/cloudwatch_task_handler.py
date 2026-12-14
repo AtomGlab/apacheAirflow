@@ -110,6 +110,8 @@ class CloudWatchRemoteLogIO(LoggingMixin):  # noqa: D101
         init=False, default=None, repr=False
     )
     _closed: bool = attrs.field(init=False, default=False, repr=False)
+    _flush_deferred: threading.Event = attrs.field(init=False, factory=threading.Event, repr=False)
+    _flush_lock: threading.Lock = attrs.field(init=False, factory=threading.Lock, repr=False, eq=False)
     _stream_names: OrderedDict[tuple, tuple[float, list[str]]] = attrs.field(
         init=False, factory=OrderedDict, repr=False
     )
@@ -246,11 +248,30 @@ class CloudWatchRemoteLogIO(LoggingMixin):  # noqa: D101
         handler. Read the cached handler directly so we never build one just to flush it.
         """
         self._closed = True
-        handler = self._cached_handler
-        if handler is None or handler.shutting_down:
-            return
+        with self._flush_lock:
+            if self._flush_deferred.is_set():
+                return
+            self._flush_handler()
 
-        handler.flush()
+    @contextlib.contextmanager
+    def defer_flush(self) -> Generator[None, None, None]:
+        """Defer upload flushes in a batch and flush the shared handler once at the end."""
+        with self._flush_lock:
+            self._flush_deferred.set()
+        try:
+            yield
+        finally:
+            with self._flush_lock:
+                self._flush_deferred.clear()
+                try:
+                    self._flush_handler()
+                except Exception:
+                    self.log.exception("Failed to flush CloudWatch logs after the deferred flush batch")
+
+    def _flush_handler(self) -> None:
+        handler = self._cached_handler
+        if handler is not None and not handler.shutting_down:
+            handler.flush()
 
     def upload(self, path: os.PathLike | str, ti: RuntimeTI | None = None) -> None:
         """Upload the given log path to the remote storage."""

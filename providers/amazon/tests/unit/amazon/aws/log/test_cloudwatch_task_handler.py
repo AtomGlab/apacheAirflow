@@ -18,10 +18,12 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import logging
 import os
 import textwrap
+import threading
 import time
 from datetime import UTC, datetime as dt, timedelta
 from pathlib import Path
@@ -351,6 +353,77 @@ class TestCloudRemoteLogIO:
                 self.subject.upload(outside_path, self.ti)
         dag_dir = self.local_log_location / "dag_id=a"
         assert dag_dir.exists()
+
+    def test_defer_flush_batches_uploads_from_copied_io(self):
+        handler = mock.Mock(shutting_down=False)
+        self.subject._cached_handler = handler
+        first_upload = copy.copy(self.subject)
+        second_upload = copy.copy(self.subject)
+
+        with self.subject.defer_flush():
+            first_upload.close()
+            second_upload.close()
+            handler.flush.assert_not_called()
+
+        handler.flush.assert_called_once()
+
+    def test_defer_flush_waits_for_flush_already_in_progress(self):
+        flush_started = threading.Event()
+        release_flush = threading.Event()
+        defer_attempted = threading.Event()
+        defer_entered = threading.Event()
+
+        def flush():
+            if not flush_started.is_set():
+                flush_started.set()
+                release_flush.wait(timeout=30)
+
+        handler = mock.Mock(shutting_down=False, flush=mock.Mock(side_effect=flush))
+        self.subject._cached_handler = handler
+        close_thread = threading.Thread(target=self.subject.close)
+
+        def defer():
+            defer_attempted.set()
+            with self.subject.defer_flush():
+                defer_entered.set()
+
+        defer_thread = threading.Thread(target=defer)
+        close_thread.start()
+        try:
+            assert flush_started.wait(timeout=30)
+            defer_thread.start()
+            assert defer_attempted.wait(timeout=30)
+            assert not defer_entered.is_set()
+            release_flush.set()
+            assert defer_entered.wait(timeout=30)
+        finally:
+            release_flush.set()
+            close_thread.join(timeout=30)
+            if defer_thread.ident is not None:
+                defer_thread.join(timeout=30)
+
+        assert not close_thread.is_alive()
+        assert not defer_thread.is_alive()
+        assert handler.flush.call_count == 2
+
+    def test_defer_flush_does_not_raise_when_final_flush_fails(self):
+        handler = mock.Mock(shutting_down=False, flush=mock.Mock(side_effect=RuntimeError("flush failed")))
+        self.subject._cached_handler = handler
+
+        with self.subject.defer_flush():
+            pass
+
+        handler.flush.assert_called_once()
+
+    def test_defer_flush_failure_does_not_mask_batch_exception(self):
+        handler = mock.Mock(shutting_down=False, flush=mock.Mock(side_effect=RuntimeError("flush failed")))
+        self.subject._cached_handler = handler
+
+        with pytest.raises(ValueError, match="batch failed"):
+            with self.subject.defer_flush():
+                raise ValueError("batch failed")
+
+        handler.flush.assert_called_once()
 
     @mock.patch("airflow.sdk.log.relative_path_from_logger")
     @mock.patch.object(CloudWatchRemoteLogIO, "handler", new_callable=mock.PropertyMock)
